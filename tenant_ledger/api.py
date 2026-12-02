@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from calendar import monthrange
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from datetime import date
@@ -10,15 +11,21 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from tenant_ledger.auth import Reader, Writer, load_keys
+from tenant_ledger.auth import Authenticated, Reader, Writer, load_keys
 from tenant_ledger.models import (
+    CalendarDate,
+    ClientBalance,
+    CurrencySummary,
     EntryDetail,
     EntryInput,
     ImportResult,
     InputError,
+    MonthlySummary,
     Movement,
+    Reference,
     ReversalInput,
     ReversalResult,
+    YearMonth,
     format_amount,
     validation_details,
 )
@@ -163,7 +170,45 @@ def create_app() -> FastAPI:
 
         if result.status == "duplicate":
             response.status_code = 200
+        assert result.entry_id is not None
         return ReversalResult(entry_id=result.entry_id, status=result.status)
+
+    @service.get("/clients/{client_ref}/balance")
+    def client_balance(
+        client_ref: Reference, as_of: CalendarDate, principal: Authenticated, store: Store
+    ) -> ClientBalance:
+        """Return only balances by currency through the inclusive effective date."""
+        totals = store.totals(principal.tenant, client_ref, date.min, as_of)
+        return ClientBalance(
+            client_ref=client_ref,
+            as_of=as_of,
+            balances={
+                currency: format_amount(amounts.net, currency)
+                for currency, amounts in totals.items()
+            },
+        )
+
+    @service.get("/clients/{client_ref}/monthly-summary")
+    def monthly_summary(
+        client_ref: Reference, month: YearMonth, principal: Reader, store: Store
+    ) -> MonthlySummary:
+        """Summarize a YYYY-MM month by currency; reversals subtract in their effective month."""
+        first = date.fromisoformat(f"{month}-01")
+        last = first.replace(day=monthrange(first.year, first.month)[1])
+        totals = store.totals(principal.tenant, client_ref, first, last)
+        return MonthlySummary(
+            client_ref=client_ref,
+            month=month,
+            currencies={
+                currency: CurrencySummary(
+                    inflows=format_amount(amounts.inflows, currency),
+                    outflows=format_amount(amounts.outflows, currency),
+                    fees=format_amount(amounts.fees, currency),
+                    net_change=format_amount(amounts.net, currency),
+                )
+                for currency, amounts in totals.items()
+            },
+        )
 
     return service
 

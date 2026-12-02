@@ -37,6 +37,17 @@ CalendarDate = Annotated[date, BeforeValidator(check_date_text)]
 EffectiveDate = Annotated[CalendarDate, AfterValidator(check_not_future)]
 
 
+def check_month(value: str) -> str:
+    if value.startswith("0000"):
+        raise ValueError("Year must be 0001 or later")
+    return value
+
+
+YearMonth = Annotated[
+    str, StringConstraints(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$"), AfterValidator(check_month)
+]
+
+
 def format_amount(amount_minor: int, currency: Currency) -> str:
     digits = MINOR_DIGITS[currency]
     if digits == 0:
@@ -150,3 +161,22 @@ class EntryDetail(BaseModel):
     recorded_at: datetime
     reversal_of: str | None
     reversed_by: str | None
+
+
+class ClientBalance(BaseModel):
+    client_ref: str
+    as_of: date
+    balances: dict[Currency, str]
+
+
+class CurrencySummary(BaseModel):
+    inflows: str
+    outflows: str
+    fees: str
+    net_change: str
+
+
+class MonthlySummary(BaseModel):
+    client_ref: str
+    month: str
+    currencies: dict[Currency, CurrencySummary]

@@ -1,14 +1,15 @@
 import sqlite3
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
 from tenant_ledger.auth import Principal
-from tenant_ledger.models import Movement
+from tenant_ledger.models import Currency, Movement
 
 SCHEMA = """
 BEGIN IMMEDIATE;
@@ -33,6 +34,10 @@ CREATE TABLE IF NOT EXISTS entries (
         OR (kind != 'transfer' AND to_client_ref IS NULL))
 ) STRICT;
 
+CREATE INDEX IF NOT EXISTS entries_by_client_date ON entries (tenant, client_ref, effective_on);
+CREATE INDEX IF NOT EXISTS entries_by_destination_date
+    ON entries (tenant, to_client_ref, effective_on) WHERE to_client_ref IS NOT NULL;
+
 CREATE TRIGGER IF NOT EXISTS entries_no_update BEFORE UPDATE ON entries
 BEGIN
     SELECT RAISE(ABORT, 'Ledger entries are immutable');
@@ -50,6 +55,17 @@ COMMIT;
 class WriteResult:
     status: Literal["created", "duplicate", "conflict"]
     entry_id: str | None = None
+
+
+@dataclass
+class Totals:
+    inflows: int = 0
+    outflows: int = 0
+    fees: int = 0
+
+    @property
+    def net(self) -> int:
+        return self.inflows - self.outflows - self.fees
 
 
 class LedgerStore:
@@ -85,6 +101,45 @@ class LedgerStore:
             """,
             (tenant, entry_id),
         ).fetchone()
+
+    def totals(
+        self, tenant: str, client_ref: str, start: date, end: date
+    ) -> dict[Currency, Totals]:
+        # Both legs are read in one snapshot. Python integers keep long histories exact.
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                """
+                SELECT currency, amount_minor, reversal_of,
+                    CASE kind WHEN 'deposit' THEN 'inflows' WHEN 'fee' THEN 'fees'
+                        ELSE 'outflows' END AS category
+                FROM entries
+                WHERE tenant = :tenant AND client_ref = :client
+                    AND effective_on BETWEEN :start AND :end
+                UNION ALL
+                SELECT currency, amount_minor, reversal_of, 'inflows' AS category
+                FROM entries
+                WHERE tenant = :tenant AND to_client_ref = :client
+                    AND effective_on BETWEEN :start AND :end
+                """,
+                {
+                    "tenant": tenant,
+                    "client": client_ref,
+                    "start": start.isoformat(),
+                    "end": end.isoformat(),
+                },
+            )
+            totals: dict[Currency, Totals] = defaultdict(Totals)
+            for row in rows:
+                amount = row["amount_minor"] if row["reversal_of"] is None else -row["amount_minor"]
+                current = totals[row["currency"]]
+                match row["category"]:
+                    case "inflows":
+                        current.inflows += amount
+                    case "outflows":
+                        current.outflows += amount
+                    case "fees":
+                        current.fees += amount
+        return dict(totals)
 
     def write(
         self, db: sqlite3.Connection, principal: Principal, movement: Movement
