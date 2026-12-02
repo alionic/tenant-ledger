@@ -1,16 +1,27 @@
 import os
 import sqlite3
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Body, Depends, FastAPI, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from tenant_ledger.auth import Writer, load_keys
-from tenant_ledger.models import EntryInput, ImportResult, InputError, Movement, validation_details
+from tenant_ledger.auth import Reader, Writer, load_keys
+from tenant_ledger.models import (
+    EntryDetail,
+    EntryInput,
+    ImportResult,
+    InputError,
+    Movement,
+    ReversalInput,
+    ReversalResult,
+    format_amount,
+    validation_details,
+)
 from tenant_ledger.store import LedgerStore
 
 BULK_EXAMPLE = [
@@ -96,6 +107,63 @@ def create_app() -> FastAPI:
                         index=index, status=result.status, entry_id=result.entry_id, errors=errors
                     )
         return [results[index] for index in range(len(rows))]
+
+    @service.get("/entries/{entry_id}")
+    def entry_detail(entry_id: str, principal: Reader, store: Store) -> EntryDetail:
+        """Read an entry and its audit metadata."""
+        with closing(store.connect()) as db:
+            row = store.get_entry(db, principal.tenant, entry_id)
+        if row is None:
+            raise HTTPException(404, "Entry not found")
+        return EntryDetail.model_validate(
+            dict(row)
+            | {
+                "entry_id": row["id"],
+                "amount": format_amount(row["amount_minor"], row["currency"]),
+            }
+        )
+
+    @service.post(
+        "/entries/{entry_id}/reversals",
+        status_code=201,
+        responses={
+            200: {"model": ReversalResult, "description": "Identical reversal already exists"},
+            404: {"description": "Entry not found"},
+            409: {"description": "Reversal or reference conflicts with the ledger"},
+        },
+    )
+    def reverse_entry(
+        entry_id: str, body: ReversalInput, response: Response, principal: Writer, store: Store
+    ) -> ReversalResult:
+        """Append an equal and opposite correction without changing the original entry."""
+        with store.write_transaction() as db:
+            original = store.get_entry(db, principal.tenant, entry_id)
+            if original is None:
+                raise HTTPException(404, "Entry not found")
+            if original["reversal_of"] is not None:
+                raise HTTPException(409, "A reversal cannot itself be reversed")
+            if body.effective_on < date.fromisoformat(original["effective_on"]):
+                raise HTTPException(422, "Reversal date cannot precede the original effective date")
+            result = store.write(
+                db,
+                principal,
+                Movement(
+                    external_ref=body.external_ref,
+                    client_ref=original["client_ref"],
+                    to_client_ref=original["to_client_ref"],
+                    kind=original["kind"],
+                    currency=original["currency"],
+                    amount_minor=original["amount_minor"],
+                    effective_on=body.effective_on.isoformat(),
+                    reversal_of=entry_id,
+                ),
+            )
+            if result.status == "conflict":
+                raise HTTPException(409, "Entry already reversed or reference already used")
+
+        if result.status == "duplicate":
+            response.status_code = 200
+        return ReversalResult(entry_id=result.entry_id, status=result.status)
 
     return service
 

@@ -37,6 +37,15 @@ CalendarDate = Annotated[date, BeforeValidator(check_date_text)]
 EffectiveDate = Annotated[CalendarDate, AfterValidator(check_not_future)]
 
 
+def format_amount(amount_minor: int, currency: Currency) -> str:
+    digits = MINOR_DIGITS[currency]
+    if digits == 0:
+        return str(amount_minor)
+    whole, fraction = divmod(abs(amount_minor), 10**digits)
+    sign = "-" if amount_minor < 0 else ""
+    return f"{sign}{whole}.{fraction:0{digits}d}"
+
+
 @dataclass(frozen=True)
 class Movement:
     external_ref: str
@@ -114,3 +123,30 @@ class ImportResult(BaseModel):
     status: Literal["created", "duplicate", "conflict", "invalid"]
     entry_id: str | None = None
     errors: list[InputError] | None = None
+
+
+class ReversalInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    external_ref: Reference
+    effective_on: EffectiveDate
+
+
+class ReversalResult(BaseModel):
+    entry_id: str
+    status: Literal["created", "duplicate"]
+
+
+class EntryDetail(BaseModel):
+    entry_id: str
+    external_ref: str
+    client_ref: str
+    to_client_ref: str | None
+    kind: Kind
+    currency: Currency
+    amount: str
+    effective_on: date
+    actor: str
+    recorded_at: datetime
+    reversal_of: str | None
+    reversed_by: str | None

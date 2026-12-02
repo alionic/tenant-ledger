@@ -59,3 +59,12 @@ def require_writer(principal: Authenticated) -> Principal:
 
 
 Writer = Annotated[Principal, Depends(require_writer)]
+
+
+def require_reader(principal: Authenticated) -> Principal:
+    if principal.role == "support":
+        raise HTTPException(403, "Reader or writer access required")
+    return principal
+
+
+Reader = Annotated[Principal, Depends(require_reader)]

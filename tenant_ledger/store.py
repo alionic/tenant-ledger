@@ -74,6 +74,18 @@ class LedgerStore:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
+    def get_entry(self, db: sqlite3.Connection, tenant: str, entry_id: str) -> sqlite3.Row | None:
+        return db.execute(
+            """
+            SELECT original.*, reversal.id AS reversed_by
+            FROM entries AS original
+            LEFT JOIN entries AS reversal
+                ON reversal.tenant = original.tenant AND reversal.reversal_of = original.id
+            WHERE original.tenant = ? AND original.id = ?
+            """,
+            (tenant, entry_id),
+        ).fetchone()
+
     def write(
         self, db: sqlite3.Connection, principal: Principal, movement: Movement
     ) -> WriteResult:
