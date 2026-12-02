@@ -1,5 +1,5 @@
 # Operating notes
-- Bulk import returns one result per row: clean rows commit together, and invalid rows or reference conflicts don't block them. An unexpected database failure rolls back the batch.
+- Bulk import accepts up to 500 rows and 1 MiB. Clean rows commit together despite invalid rows or reference conflicts; an unexpected database failure rolls back the batch.
 - Use stable source references: the same tenant and reference replay only identical normalized data. Two different references can still describe the same real movement.
 - Amounts use integer minor units for USD, EUR, GBP and JPY; there is no rounding, FX or combined cross-currency figure. A same-currency transfer records both legs in one row.
 - Audit detail includes the posting actor, UTC recording timestamp and reversal links. Correct an entry with a reversal and, if needed, a new posting under its own reference.

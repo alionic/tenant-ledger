@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
@@ -15,6 +17,7 @@ from tenant_ledger.auth import Authenticated, Reader, Writer, load_keys
 from tenant_ledger.models import (
     CalendarDate,
     ClientBalance,
+    ClientReference,
     CurrencySummary,
     EntryDetail,
     EntryInput,
@@ -22,14 +25,13 @@ from tenant_ledger.models import (
     InputError,
     MonthlySummary,
     Movement,
-    Reference,
     ReversalInput,
     ReversalResult,
     YearMonth,
     format_amount,
     validation_details,
 )
-from tenant_ledger.store import LedgerStore
+from tenant_ledger.store import LedgerStore, is_busy
 
 BULK_EXAMPLE = [
     [
@@ -49,7 +51,7 @@ BULK_EXAMPLE = [
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.keys = load_keys()
     app.state.store = LedgerStore(Path(os.getenv("LEDGER_DB", "ledger.sqlite3")).resolve())
-    app.state.store.initialize()
+    await run_in_threadpool(app.state.store.initialize)
     yield
 
 
@@ -61,12 +63,13 @@ Store = Annotated[LedgerStore, Depends(get_store)]
 
 
 def create_app() -> FastAPI:
-    service = FastAPI(title="Tenant Ledger", version="0.1.0", lifespan=lifespan)
+    service = FastAPI(
+        title="Tenant Ledger", version="0.1.0", lifespan=lifespan, max_body_size=1024 * 1024
+    )
 
     @service.exception_handler(sqlite3.OperationalError)
     async def handle_sqlite_error(_request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
-        error_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
-        if error_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if not is_busy(exc):
             raise exc
         return JSONResponse(
             status_code=503,
@@ -74,7 +77,23 @@ def create_app() -> FastAPI:
             headers={"Retry-After": "1"},
         )
 
-    @service.post("/entries/bulk", response_model_exclude_none=True)
+    @service.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        errors = [
+            {
+                "loc": error["loc"][:-1] if error["type"] == "extra_forbidden" else error["loc"],
+                "type": error["type"],
+                "msg": error["msg"],
+            }
+            for error in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": errors})
+
+    @service.post(
+        "/entries/bulk",
+        response_model_exclude_none=True,
+        responses={413: {"description": "Request body exceeds 1 MiB"}},
+    )
     def import_entries(
         rows: Annotated[list[Any], Body(min_length=1, max_length=500, examples=BULK_EXAMPLE)],
         principal: Writer,
@@ -175,7 +194,7 @@ def create_app() -> FastAPI:
 
     @service.get("/clients/{client_ref}/balance")
     def client_balance(
-        client_ref: Reference, as_of: CalendarDate, principal: Authenticated, store: Store
+        client_ref: ClientReference, as_of: CalendarDate, principal: Authenticated, store: Store
     ) -> ClientBalance:
         """Return only balances by currency through the inclusive effective date."""
         totals = store.totals(principal.tenant, client_ref, date.min, as_of)
@@ -190,7 +209,7 @@ def create_app() -> FastAPI:
 
     @service.get("/clients/{client_ref}/monthly-summary")
     def monthly_summary(
-        client_ref: Reference, month: YearMonth, principal: Reader, store: Store
+        client_ref: ClientReference, month: YearMonth, principal: Reader, store: Store
     ) -> MonthlySummary:
         """Summarize a YYYY-MM month by currency; reversals subtract in their effective month."""
         first = date.fromisoformat(f"{month}-01")

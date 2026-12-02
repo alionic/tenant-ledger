@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
@@ -58,6 +59,8 @@ def test_bulk_accepts_good_rows_and_preserves_retry_outcomes(client, auth, entry
         {"tenant": "south"},
         {"kind": "transfer"},
         {"kind": "transfer", "to_client_ref": "account-1"},
+        {"client_ref": "."},
+        {"kind": "transfer", "to_client_ref": ".."},
         {"to_client_ref": "account-2"},
     ],
 )
@@ -76,6 +79,48 @@ def test_future_effective_date_is_rejected(client, auth, entry):
 @pytest.mark.parametrize("payload", [[], {"entries": []}, [None] * 501])
 def test_batch_envelope_has_limits(client, auth, payload):
     assert client.post(BULK, headers=auth(), json=payload).status_code == 422
+
+
+def test_bulk_accepts_full_batch_of_large_valid_rows(client, auth, entry):
+    rows = [
+        entry(
+            f"{i:0100d}",
+            client_ref="a" * 100,
+            kind="transfer",
+            to_client_ref="b" * 100,
+            amount="9999999999999.99",
+        )
+        for i in range(500)
+    ]
+    response = client.post(BULK, headers=auth(), json=rows)
+    assert response.status_code == 200
+    assert len(response.json()) == len(rows)
+    assert all(row["status"] == "created" for row in response.json())
+
+
+def test_oversized_streamed_request_is_rejected_before_writing(client, auth, entry):
+    payload = iter([json.dumps([entry()]).encode(), b" " * (1024 * 1024)])
+    response = client.post(
+        BULK, headers=auth() | {"Content-Type": "application/json"}, content=payload
+    )
+    assert "content-length" not in response.request.headers
+    assert response.status_code == 413
+    assert client.post(BULK, headers=auth(), json=[entry()]).json()[0]["status"] == "created"
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        (BULK, b"1e400"),
+        ("/entries/example/reversals", b'{"external_ref":1e400,"effective_on":"2024-01-01"}'),
+    ],
+)
+def test_validation_errors_do_not_echo_invalid_values(client, auth, path, payload):
+    response = client.post(
+        path, headers=auth() | {"Content-Type": "application/json"}, content=payload
+    )
+    assert response.status_code == 422
+    assert set(response.json()["detail"][0]) == {"loc", "type", "msg"}
 
 
 def test_only_writers_can_import_and_tenants_have_separate_idempotency_keys(client, auth, entry):

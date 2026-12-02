@@ -14,3 +14,5 @@ OpenCode with GPT-6.2 Sol was used to design, implement and verify Tenant Ledger
 - Rejected floating-point amounts and silent rounding; stored exact minor units and verified currency precision and date cutoffs.
 - Used one immutable row for both transfer legs and a separately dated reversal row, rather than changing committed entries.
 - Bound identity and role to server-side credentials and tested access across two firms and across support, reader and writer roles.
+- Review found unbounded request bytes, unreliable errors for malformed inputs, and client references that could not be looked up. Added an early body limit, safe validation responses, and reference checks.
+- Concurrent startup testing exposed SQLite journal-mode contention on a fresh file; added bounded retries for that startup transition.

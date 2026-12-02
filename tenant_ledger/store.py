@@ -5,12 +5,14 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Literal
 from uuid import uuid4
 
 from tenant_ledger.auth import Principal
 from tenant_ledger.models import Currency, Movement
 
+DATABASE_TIMEOUT = 5
 SCHEMA = """
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS entries (
@@ -51,6 +53,12 @@ COMMIT;
 """
 
 
+def is_busy(exc: sqlite3.OperationalError) -> bool:
+    # The primary result code is the low byte of SQLite's extended result code.
+    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+    return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 @dataclass(frozen=True)
 class WriteResult:
     status: Literal["created", "duplicate", "conflict"]
@@ -73,7 +81,7 @@ class LedgerStore:
         self.path = path
 
     def connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        db = sqlite3.connect(self.path, timeout=DATABASE_TIMEOUT, isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("PRAGMA recursive_triggers = ON")
@@ -81,7 +89,19 @@ class LedgerStore:
 
     def initialize(self) -> None:
         with closing(self.connect()) as db:
-            db.execute("PRAGMA journal_mode = WAL").fetchone()
+            # Switching journal mode on a new file can return BUSY immediately
+            # if another worker is also opening it, bypassing SQLite's timeout.
+            deadline = monotonic() + DATABASE_TIMEOUT
+            while True:
+                try:
+                    mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                    break
+                except sqlite3.OperationalError as exc:
+                    if not is_busy(exc) or monotonic() >= deadline:
+                        raise
+                    sleep(0.05)
+            if mode != "wal":
+                raise RuntimeError("Could not enable WAL for the ledger database")
             db.executescript(SCHEMA)
 
     @contextmanager

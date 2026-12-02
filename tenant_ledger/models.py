@@ -21,6 +21,15 @@ Kind = Literal["deposit", "withdrawal", "fee", "transfer"]
 MINOR_DIGITS: dict[Currency, int] = {"USD": 2, "EUR": 2, "GBP": 2, "JPY": 0}
 
 
+def check_client_ref(value: str) -> str:
+    if value in (".", ".."):
+        raise ValueError("Client reference cannot be a reserved URL path segment")
+    return value
+
+
+ClientReference = Annotated[Reference, AfterValidator(check_client_ref)]
+
+
 def check_date_text(value: object) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
         raise ValueError("Use YYYY-MM-DD")
@@ -73,12 +82,12 @@ class EntryInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     external_ref: Reference
-    client_ref: Reference
+    client_ref: ClientReference
     kind: Kind
     currency: Currency
     amount: Annotated[str, StringConstraints(pattern=r"^[0-9]{1,13}(\.[0-9]{1,2})?$")]
     effective_on: EffectiveDate
-    to_client_ref: Reference | None = None
+    to_client_ref: ClientReference | None = None
 
     @field_validator("amount")
     @classmethod
